@@ -29,6 +29,9 @@ pub(crate) enum Mode {
     Pipeline,
     ConcurrentCpu,
     ConcurrentDirectMl,
+    /// Two index writers fed by a single bounded decoder. Always serialize
+    /// inference, including after a DirectML session falls back to the CPU.
+    Paired,
 }
 
 pub(crate) struct Run {
@@ -69,7 +72,7 @@ impl Run {
         }
     }
 
-    fn count_decode(&self, _shared: bool) {
+    pub(crate) fn count_decode(&self, _shared: bool) {
         #[cfg(test)]
         if let Some(timings) = &self.timings {
             timings.decodes[usize::from(_shared)].fetch_add(1, Ordering::Relaxed);
@@ -103,7 +106,7 @@ impl Inference<'_> {
         directml: bool,
         operation: impl FnOnce() -> T,
     ) -> Result<Option<T>, String> {
-        let _gpu = if directml && self.mode == Mode::ConcurrentDirectMl {
+        let _gpu = if matches!(self.mode, Mode::Paired | Mode::ConcurrentDirectMl) {
             let permit = self
                 .run
                 .measure(Stage::InferenceWait, || GPU.acquire(1, self.cancel, || {}))?;
@@ -238,7 +241,7 @@ impl Mode {
         }
         let threads = thread::available_parallelism().map_or(1, usize::from);
         let prefers_directml = device::prefers_directml(app);
-        let directml_ready = prefers_directml && device::indexing_uses_directml();
+        let directml_ready = prefers_directml && device::indexing_uses_directml(app);
         let cpu_opt_in = !prefers_directml && concurrent.is_some_and(|value| value == "1");
         Self::for_device(threads, directml_ready, cpu_opt_in)
     }
@@ -269,7 +272,7 @@ impl Mode {
     ) -> Result<Option<Permit<'static>>, String> {
         let count = match self {
             Self::Serial | Self::Pipeline => 2,
-            Self::ConcurrentCpu | Self::ConcurrentDirectMl => 1,
+            Self::ConcurrentCpu | Self::ConcurrentDirectMl | Self::Paired => 1,
         };
         let permit = JOBS.acquire(count, &job.cancel, || {
             job.queued.store(true, Ordering::Relaxed);
@@ -284,7 +287,7 @@ impl Mode {
         cancel: &AtomicBool,
         run: impl FnOnce() -> T,
     ) -> Result<Option<T>, String> {
-        if self == Self::ConcurrentDirectMl {
+        if matches!(self, Self::ConcurrentDirectMl | Self::Paired) {
             let Some(_permit) = GPU.acquire(1, cancel, || {})? else {
                 return Ok(None);
             };
@@ -297,6 +300,7 @@ impl Mode {
     pub(crate) fn with_prepared<J, T, R>(
         self,
         optimized: bool,
+        cancel: &AtomicBool,
         jobs: impl Iterator<Item = J> + Send,
         prepare: impl FnMut(J) -> Option<T> + Send,
         consume: impl FnOnce(&mut dyn Iterator<Item = T>) -> Result<R, String>,
@@ -324,6 +328,11 @@ impl Mode {
                 .map_err(error)?;
             let mut photos = receive.into_iter();
             let result = consume(&mut photos);
+            // A failed writer may have a producer waiting for a distant frame
+            // in a sparse plan. Let it exit without waiting for the other index.
+            if result.is_err() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             drop(photos);
             worker.join().map_err(|_| "AI 照片预处理异常结束。")?;
             result
@@ -389,6 +398,7 @@ struct DecodeState {
 
 pub(crate) struct DecodeAccess<'a>(Option<&'a DecodePool>);
 
+#[derive(Clone)]
 pub(crate) struct Decoded(Arc<Flight>);
 
 impl Decoded {
@@ -574,6 +584,22 @@ impl Active {
             && scan_id.is_none_or(|id| id == job.scan_id)
         {
             job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // A writer can hold the reservation while it is still inspecting the
+    // database. Repeat cancellation until even that late registration drains.
+    pub(crate) fn stop_and_wait<'a>(
+        &self,
+        reservation: &'a Mutex<()>,
+    ) -> Result<std::sync::MutexGuard<'a, ()>, String> {
+        loop {
+            self.cancel(None);
+            match reservation.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => thread::sleep(CANCEL_POLL),
+                Err(cause) => return Err(error(cause)),
+            }
         }
     }
 }
@@ -863,11 +889,48 @@ mod tests {
     }
 
     #[test]
+    fn model_switch_waits_for_a_writer_still_reading_status() {
+        let active = Active::new();
+        let reservation = Mutex::new(());
+        let writer = reservation.lock().unwrap();
+        thread::scope(|scope| {
+            let switch = scope.spawn(|| {
+                drop(active.stop_and_wait(&reservation).unwrap());
+            });
+            thread::sleep(CANCEL_POLL * 2);
+            let job = active.start(1).unwrap();
+            for _ in 0..80 {
+                if job.job.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(CANCEL_POLL);
+            }
+            let cancelled = job.job.cancel.load(Ordering::Relaxed);
+            drop(job);
+            drop(writer);
+            switch.join().unwrap();
+            assert!(cancelled);
+        });
+    }
+
+    #[test]
+    fn writer_error_cancels_prefetch() {
+        let cancel = AtomicBool::new(false);
+        let result = Mode::Paired.with_prepared(false, &cancel, 0..2, Some, |photos| {
+            assert_eq!(photos.next(), Some(0));
+            Err::<(), _>("write failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "write failed");
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn prefetch_overlaps_and_drains_when_consumer_stops() {
         let (send, prepared) = mpsc::channel();
         Mode::Pipeline
             .with_prepared(
                 true,
+                &AtomicBool::new(false),
                 0..3,
                 |photo| {
                     send.send(photo).unwrap();

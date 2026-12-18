@@ -55,6 +55,30 @@ fn session(path: &Path, device: &SessionDevice, directml: bool) -> Result<Sessio
     session_with_image_size(path, device, directml, None)
 }
 
+#[cfg(test)]
+fn directml_tuning(threads: Option<&str>, spin: Option<&str>) -> (Option<usize>, Option<bool>) {
+    let threads = threads
+        .and_then(|n| n.parse().ok())
+        .filter(|n| matches!(n, 1 | 2 | 4));
+    let spin = match spin {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    };
+    (threads, spin)
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+fn tune_directml_model(path: &Path, logical: usize) -> bool {
+    logical >= 12
+        && matches!(
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str()),
+            Some("chinese-clip-vit-l14-336px-fp32-v1" | "yunet-auraface-fp32-v1")
+        )
+}
+
 fn session_with_image_size(
     path: &Path,
     device: &SessionDevice,
@@ -91,6 +115,36 @@ fn session_with_image_size(
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     let builder = if directml {
         use ort::ep::{DirectML, directml::PerformancePreference};
+        // Leave CPU sessions (including fallback) and untested models unchanged.
+        let builder = if tune_directml_model(path, logical) {
+            builder
+                .with_intra_threads(2)
+                .map_err(error)?
+                .with_intra_op_spinning(false)
+                .map_err(error)?
+        } else {
+            builder
+        };
+        // Benchmarks may tune DirectML independently of the CPU retry path.
+        #[cfg(test)]
+        let builder = {
+            let (threads, spin) = directml_tuning(
+                std::env::var("PHOTOSYS_AI_BENCHMARK_DML_THREADS")
+                    .ok()
+                    .as_deref(),
+                std::env::var("PHOTOSYS_AI_BENCHMARK_DML_SPIN")
+                    .ok()
+                    .as_deref(),
+            );
+            let mut builder = builder;
+            if let Some(threads) = threads {
+                builder = builder.with_intra_threads(threads).map_err(error)?;
+            }
+            if let Some(enabled) = spin {
+                builder = builder.with_intra_op_spinning(enabled).map_err(error)?;
+            }
+            builder
+        };
         builder
             .with_parallel_execution(false)
             .map_err(error)?
@@ -593,6 +647,33 @@ pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directml_defaults_only_apply_to_measured_models() {
+        let clip = Path::new("chinese-clip-vit-l14-336px-fp32-v1/model.onnx");
+        assert!(tune_directml_model(clip, 12));
+        assert!(tune_directml_model(
+            Path::new("yunet-auraface-fp32-v1/model.onnx"),
+            12
+        ));
+        assert!(!tune_directml_model(clip, 8));
+        assert!(!tune_directml_model(
+            Path::new("yunet-sface-fp32-v1/model.onnx"),
+            12
+        ));
+    }
+
+    #[test]
+    fn directml_benchmark_options_are_independent_and_opt_in() {
+        assert_eq!(directml_tuning(None, None), (None, None));
+        assert_eq!(directml_tuning(Some("8"), Some("yes")), (None, None));
+        assert_eq!(directml_tuning(Some("1"), None), (Some(1), None));
+        assert_eq!(
+            directml_tuning(Some("2"), Some("0")),
+            (Some(2), Some(false))
+        );
+        assert_eq!(directml_tuning(Some("4"), Some("1")), (Some(4), Some(true)));
+    }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     mod windows {

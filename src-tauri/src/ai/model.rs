@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -15,8 +15,10 @@ use tauri_plugin_dialog::DialogExt;
 #[cfg(test)]
 use super::inference;
 use super::{
-    device::{self, SessionDevice, SessionStatus},
+    catalog::{self, ModelSpec},
+    device::{self, SessionStatus},
     download, error,
+    idle::{Cache, Loaded, SEARCH_IDLE},
     inference::Runtime,
 };
 
@@ -24,13 +26,8 @@ pub(crate) static PEOPLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MODEL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static TASK: Mutex<()> = Mutex::new(());
 static CANCEL: AtomicBool = AtomicBool::new(false);
-static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
-
-struct Loaded {
-    directory: PathBuf,
-    stamps: Vec<(u64, std::time::SystemTime)>,
-    runtime: Arc<Runtime>,
-}
+static LOADED: LazyLock<Cache<Runtime>> =
+    LazyLock::new(|| Cache::new(SEARCH_IDLE, Runtime::inference_status));
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct Asset {
@@ -143,68 +140,25 @@ pub(crate) fn verify_assets(directory: &Path, cancel: &AtomicBool) -> Result<(),
     Ok(())
 }
 
-#[cfg(test)]
-fn stamps(directory: &Path) -> Result<Vec<(u64, std::time::SystemTime)>, String> {
-    ASSETS
-        .iter()
-        .map(|a| {
-            let metadata = regular_file(&directory.join(a.name))?;
-            Ok((metadata.len(), metadata.modified().map_err(error)?))
-        })
-        .collect()
-}
-
 pub(crate) fn runtime(app: &AppHandle) -> Result<Arc<Runtime>, String> {
-    runtime_for(app, super::catalog::active(ModelKind::Search), true)
+    let base = selected_directory(app)?.ok_or("请先选择模型目录并安装模型。")?;
+    LOADED.runtime(
+        app,
+        &base,
+        catalog::active(ModelKind::Search),
+        Runtime::load_with_device,
+    )
 }
 
 pub(super) fn inference_status() -> Result<Vec<SessionStatus>, String> {
-    let loaded = LOADED.lock().map_err(error)?;
-    match loaded.as_ref() {
-        Some(model) if model.runtime.spec.id == super::catalog::active(ModelKind::Search).id => {
-            model.runtime.inference_status()
-        }
-        _ => Ok(Vec::new()),
-    }
+    LOADED.status(catalog::active(ModelKind::Search).id)
 }
 
-fn runtime_for(
-    app: &AppHandle,
-    spec: &'static super::catalog::ModelSpec,
-    prefer_device: bool,
-) -> Result<Arc<Runtime>, String> {
-    let base = selected_directory(app)?.ok_or("请先选择模型目录并安装模型。")?;
-    regular_directory(&base)?;
-    let directory = base.join(spec.id);
-    regular_directory(&directory)?;
-    let current = super::packages::stamps(&directory, &spec.assets)?;
-    let mut loaded = LOADED.lock().map_err(error)?;
-    if prefer_device
-        && let Some(model) = loaded.as_ref()
-        && model.directory == directory
-        && model.stamps == current
-    {
-        return Ok(model.runtime.clone());
-    }
-    verify_spec(&directory, spec)?;
-    let runtime = Arc::new(if prefer_device {
-        Runtime::load_with_device(&directory, spec, &SessionDevice::preferred(app)?)?
-    } else {
-        device::initialize(app)?;
-        Runtime::load_spec(&directory, spec)?
-    });
-    // Inspecting an inactive model must not evict the active model or keep both resident.
-    if spec.id == super::catalog::active(ModelKind::Search).id {
-        *loaded = Some(Loaded {
-            directory,
-            stamps: current,
-            runtime: runtime.clone(),
-        });
-        device::notify(app);
-    }
-    Ok(runtime)
+pub(super) fn allows_directml() -> Result<bool, String> {
+    LOADED.allows_directml(catalog::active(ModelKind::Search).id)
 }
-pub(super) fn verify_spec(
+
+pub(crate) fn verify_spec(
     directory: &Path,
     spec: &super::catalog::ModelSpec,
 ) -> Result<(), String> {
@@ -219,53 +173,90 @@ pub(super) fn verify_spec(
     }
     Ok(())
 }
-fn status_for(
-    app: &AppHandle,
-    verify: bool,
-    spec: &'static super::catalog::ModelSpec,
-) -> Result<ModelStatus, String> {
-    let base = selected_directory(app)?;
-    let active = super::catalog::active(ModelKind::Search);
+// Status is intentionally metadata-only. Activation and cold use always verify SHA-256
+// and exercise the actual inference sessions before publishing them.
+fn installed(base: &Path, spec: &ModelSpec) -> Result<bool, String> {
+    regular_directory(base)?;
+    let directory = base.join(spec.id);
+    if !directory.try_exists().map_err(error)? {
+        return Ok(false);
+    }
+    regular_directory(&directory)?;
+    for asset in &spec.assets {
+        if !regular_file(&directory.join(asset.name)).is_ok_and(|file| file.len() == asset.size) {
+            return Err(format!("{} 缺失或大小不正确，请重新安装。", asset.name));
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn require_installed(base: Option<PathBuf>, kind: ModelKind) -> Result<(), String> {
+    let name = if kind == ModelKind::Search {
+        "内容搜索"
+    } else {
+        "人物"
+    };
+    let spec = catalog::active(kind);
+    if let Some(base) = base
+        && installed(&base, spec).map_err(|reason| format!("{name}模型不可用。{reason}"))?
+    {
+        return Ok(());
+    }
+    Err(format!("请先安装{name}模型（{}）。", spec.name))
+}
+
+pub(crate) fn ensure_both_installed(app: &AppHandle) -> Result<(), String> {
+    let _task = TASK
+        .try_lock()
+        .map_err(|_| "请等待内容搜索模型安装结束。")?;
+    require_installed(selected_directory(app)?, ModelKind::Search)?;
+    super::people_model::ensure_installed(app)
+}
+
+pub(super) fn model_status(
+    base: Option<PathBuf>,
+    spec: &ModelSpec,
+    busy: Option<&str>,
+) -> ModelStatus {
+    let active = catalog::active(spec.kind);
     let mut value = ModelStatus {
         directory: base.as_ref().map(|p| p.to_string_lossy().into_owned()),
         ready: false,
         total_bytes: spec.assets.iter().map(|a| a.size).sum(),
         resumable_bytes: 0,
-        message: None,
+        message: busy.map(str::to_owned),
         model_id: spec.id,
         active_model_id: active.id,
         active_ready: false,
     };
     if let Some(base) = base {
         let staging = base.join(format!(".{}.partial", spec.id));
-        value.resumable_bytes = spec
-            .assets
-            .iter()
-            .map(|a| regular_file(&staging.join(a.name)).map_or(0, |m| m.len().min(a.size)))
-            .sum();
-        if !verify {
-            value.message = Some("正在安装模型…".into());
-        } else {
-            if base.join(spec.id).exists() {
-                match runtime_for(app, spec, spec.id == active.id) {
-                    Ok(_) => value.ready = true,
-                    Err(e) => value.message = Some(e),
-                }
-            } else if let Err(e) = regular_directory(&base) {
-                value.message = Some(e);
+        if regular_directory(&base).is_ok() && regular_directory(&staging).is_ok() {
+            value.resumable_bytes = spec
+                .assets
+                .iter()
+                .map(|a| regular_file(&staging.join(a.name)).map_or(0, |m| m.len().min(a.size)))
+                .sum();
+        }
+        if busy.is_none() {
+            match installed(&base, spec) {
+                Ok(ready) => value.ready = ready,
+                Err(e) => value.message = Some(e),
             }
             value.active_ready = if spec.id == active.id {
                 value.ready
             } else {
-                runtime(app).is_ok()
+                installed(&base, active).unwrap_or(false)
             };
         }
     }
-    Ok(value)
+    value
 }
-fn status(app: &AppHandle, verify: bool) -> Result<ModelStatus, String> {
-    status_for(app, verify, super::catalog::active(ModelKind::Search))
+
+fn status_for(app: &AppHandle, spec: &'static ModelSpec) -> Result<ModelStatus, String> {
+    Ok(model_status(selected_directory(app)?, spec, None))
 }
+
 #[tauri::command]
 pub(crate) async fn ai_model_status(
     app: AppHandle,
@@ -282,8 +273,12 @@ pub(crate) async fn ai_model_status(
             return super::people_model::status_for(&app, spec);
         }
         match TASK.try_lock() {
-            Ok(_task) => status_for(&app, true, spec),
-            Err(_) => status_for(&app, false, spec),
+            Ok(_task) => status_for(&app, spec),
+            Err(_) => Ok(model_status(
+                selected_directory(&app)?,
+                spec,
+                Some("正在安装模型…"),
+            )),
         }
     })
     .await
@@ -319,9 +314,9 @@ pub(crate) async fn ai_set_model_directory(
         temp.write_all(directory.as_bytes()).map_err(error)?;
         temp.persist(&config).map_err(error)?;
         MODEL_GENERATION.fetch_add(1, Ordering::Relaxed);
-        *LOADED.lock().map_err(|_| "模型状态异常。")? = None;
+        LOADED.clear()?;
         device::notify(&app);
-        status(&app, true)
+        status_for(&app, catalog::active(ModelKind::Search))
     })
     .await
     .map_err(error)?
@@ -392,14 +387,14 @@ fn install_spec(
         },
         || {
             if spec.id == super::catalog::active(ModelKind::Search).id {
-                *LOADED.lock().map_err(error)? = None;
+                LOADED.clear()?;
                 device::notify(app);
             }
             Ok(())
         },
     )?;
     drop(_index);
-    status_for(app, true, spec)
+    status_for(app, spec)
 }
 #[cfg(test)]
 fn install_into(
@@ -408,7 +403,7 @@ fn install_into(
     package: Option<&Path>,
     channel: &Channel<InstallProgress>,
     initialize: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Loaded<Runtime>, String> {
     let spec = super::catalog::default_model(ModelKind::Search);
     let (stamps, runtime) = super::packages::install(
         base,
@@ -425,12 +420,12 @@ fn install_into(
         },
         || Ok(()),
     )?;
-    *LOADED.lock().map_err(error)? = Some(Loaded {
-        directory: installed_directory(base),
+    Ok(Loaded::new(
+        spec.id,
+        installed_directory(base),
         stamps,
         runtime,
-    });
-    Ok(())
+    ))
 }
 #[tauri::command]
 pub(crate) async fn ai_install_model(
@@ -497,19 +492,12 @@ pub(crate) async fn ai_activate_model(
         let _task = TASK.try_lock().map_err(|_| "请等待模型安装结束。")?;
         let _index = crate::library::ai_search::stop_and_wait()?;
         // Validate before committing. On failure the selection and old cache survive.
-        let runtime = runtime_for(&app, spec, true)?;
-        let base = selected_directory(&app)?.ok_or("缺少模型目录。")?;
-        let directory = base.join(spec.id);
-        let stamps = super::packages::stamps(&directory, &spec.assets)?;
+        let base = selected_directory(&app)?.ok_or("请先选择模型目录并安装模型。")?;
+        let loaded = Loaded::verified(&app, &base, spec, Runtime::load_with_device)?;
         persist_choice(&app, spec)?;
         MODEL_GENERATION.fetch_add(1, Ordering::Relaxed);
-        *LOADED.lock().map_err(error)? = Some(Loaded {
-            stamps,
-            directory,
-            runtime,
-        });
-        device::notify(&app);
-        status_for(&app, true, spec)
+        LOADED.publish(&app, loaded)?;
+        status_for(&app, spec)
     })
     .await
     .map_err(error)?
@@ -518,6 +506,34 @@ pub(crate) async fn ai_activate_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_only_checks_model_files_and_actual_use_still_rejects_corruption() {
+        for kind in [ModelKind::Search, ModelKind::People] {
+            let base = tempfile::tempdir().unwrap();
+            let mut spec = catalog::active(kind).clone();
+            let status = || Some(base.path().to_path_buf());
+            assert!(!model_status(status(), &spec, None).ready);
+            assert!(require_installed(status(), kind).is_err());
+            let dir = base.path().join(spec.id);
+            fs::create_dir(&dir).unwrap();
+            for asset in &mut spec.assets {
+                asset.size = 4;
+                fs::write(dir.join(asset.name), b"fake").unwrap();
+            }
+            let ready = model_status(status(), &spec, None);
+            assert!(ready.ready && ready.active_ready);
+            assert!(verify_spec(&dir, &spec).is_err());
+            let busy = model_status(status(), &spec, Some("安装中"));
+            assert!(!busy.ready && !busy.active_ready);
+            assert_eq!(busy.message.as_deref(), Some("安装中"));
+            fs::write(dir.join(spec.assets[0].name), b"wrong size").unwrap();
+            let missing = model_status(status(), &spec, None);
+            assert!(!missing.ready && !missing.active_ready);
+            assert!(missing.message.unwrap().contains(spec.assets[0].name));
+        }
+    }
+
     #[test]
     fn catalog_is_pinned_and_corrupt_models_fail() {
         assert_eq!(ASSETS.iter().map(|a| a.size).sum::<u64>(), 755533779);
@@ -553,7 +569,7 @@ mod tests {
             .join(name);
         let channel = Channel::new(|_| Ok(()));
         CANCEL.store(false, Ordering::Relaxed);
-        install_into(
+        let mut loaded = install_into(
             temp.path(),
             Source::Mirror,
             Some(&package),
@@ -565,11 +581,11 @@ mod tests {
         verify_assets(&directory, &AtomicBool::new(false)).unwrap();
         assert!(directory.join("README.txt").is_file());
         // Re-selecting an installed directory can use the already self-tested runtime.
-        let loaded = LOADED.lock().unwrap();
-        let loaded = loaded.as_ref().unwrap();
-        assert_eq!(loaded.directory, directory);
-        assert_eq!(loaded.stamps, stamps(&directory).unwrap());
-        loaded.runtime.encode_text("一只小狗").unwrap();
+        let runtime = loaded
+            .reuse(temp.path(), catalog::default_model(ModelKind::Search))
+            .unwrap()
+            .unwrap();
+        runtime.encode_text("一只小狗").unwrap();
     }
 
     #[test]

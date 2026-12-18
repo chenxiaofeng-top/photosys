@@ -104,6 +104,7 @@ pub fn run() {
             library::ai_search::ai_index_status,
             library::ai_search::ai_optimize_index_storage,
             library::ai_search::ai_update_index,
+            library::joint_index::ai_update_both_indexes,
             library::ai_search::ai_cancel_index,
             library::ai_search::ai_index_issues,
             library::ai_search::ai_search,

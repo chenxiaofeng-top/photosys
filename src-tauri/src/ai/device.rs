@@ -25,16 +25,12 @@ pub(super) fn prefers_directml(app: &AppHandle) -> bool {
     SUPPORTS_DIRECTML && app.state::<Settings>().current == Preference::Auto
 }
 
-pub(super) fn indexing_uses_directml() -> bool {
-    let (Ok(search), Ok(people)) = (
-        super::model::inference_status(),
-        super::people_model::inference_status(),
-    ) else {
-        return false;
-    };
-    // The other model may still be cold. A known CPU fallback keeps admission serial.
-    !(search.is_empty() && people.is_empty())
-        && search.iter().chain(&people).all(|session| session.directml)
+pub(super) fn indexing_uses_directml(app: &AppHandle) -> bool {
+    // The settings panel no longer preloads either model. Check the actual runtime
+    // library here, retaining any known session fallback across idle eviction.
+    initialized_runtime(app).is_ok_and(|status| status.directml)
+        && super::model::allows_directml().unwrap_or(false)
+        && super::people_model::allows_directml().unwrap_or(false)
 }
 
 struct Settings {

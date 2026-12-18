@@ -24,16 +24,15 @@ use std::{
 pub(crate) use store::SCHEMA_VERSION;
 use store::{Edit, Store};
 use tauri::{AppHandle, ipc::Channel};
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 static MUTATION: Mutex<()> = Mutex::new(());
 pub(crate) fn lock_edits() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     MUTATION.lock().map_err(error)
 }
 pub(crate) fn stop_and_wait() -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    cancel_all();
-    SERIAL.lock().map_err(error)
+    ACTIVE.stop_and_wait(&SERIAL)
 }
-static ACTIVE: Active = Active::new();
+pub(super) static ACTIVE: Active = Active::new();
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IndexStatus {
@@ -47,6 +46,9 @@ pub(crate) struct IndexStatus {
     pub failed: usize,
     pub reused: usize,
     pub writable: bool,
+    pub needs_prune: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_error: Option<String>,
     pub message: Option<String>,
     pub pending_faces: usize,
     pub ignored_faces: usize,
@@ -64,7 +66,7 @@ pub(crate) fn cancel_all() {
 pub(crate) fn people_cancel_index(scan_id: u64) {
     ACTIVE.cancel(Some(scan_id));
 }
-fn status(scan_id: u64) -> Result<IndexStatus, String> {
+pub(super) fn status(scan_id: u64) -> Result<IndexStatus, String> {
     let scan = scan(scan_id)?;
     let rotations = { current(&*session()?, scan_id)?.rotations.clone() };
     let spec = ai::catalog::active(ai::ModelKind::People);
@@ -86,6 +88,7 @@ fn status(scan_id: u64) -> Result<IndexStatus, String> {
         state.enabled = s.enabled()?;
         state.needs_rebuild = ai::index_policy::needs_rebuild(&s.connection, spec, faces::VERSION)?;
         let records = s.records()?;
+        state.needs_prune = records.len() > state.total;
         for item in scan
             .items
             .iter()
@@ -172,18 +175,31 @@ pub(super) fn update_with_run(
     load: impl FnOnce() -> Result<Arc<FaceRuntime>, String>,
 ) -> Result<IndexStatus, String> {
     let _serial = SERIAL.lock().map_err(error)?;
-    let mode = run.mode.for_active_models();
+    update_reserved(status(scan_id)?, automatic, progress, run, load, None)
+}
+
+pub(super) fn update_reserved(
+    mut state: IndexStatus,
+    automatic: bool,
+    progress: &Channel<IndexStatus>,
+    run: &Run,
+    load: impl FnOnce() -> Result<Arc<FaceRuntime>, String>,
+    joint: Option<super::joint_index::Input>,
+) -> Result<IndexStatus, String> {
+    let scan_id = state.scan_id;
     let scan = scan(scan_id)?;
-    let mut state = status(scan_id)?;
     if automatic && (!state.enabled || !state.writable || state.needs_rebuild) {
         return Ok(state);
     }
     if !state.writable {
         return Err("此相册的人物索引不可写，可以浏览已有结果。".into());
     }
-    let active = ACTIVE.start(scan_id)?;
+    let (mode, active, mut stream) = super::joint_index::input(joint, run, &ACTIVE, scan_id)?;
     let cancel = &active.job.cancel;
     state.running = true;
+    if !automatic {
+        state.pending += std::mem::take(&mut state.failed);
+    }
     let Some(_slot) = mode.admit(&active.job, || {
         state.queued = true;
         let _ = progress.send(state.clone());
@@ -205,28 +221,8 @@ pub(super) fn update_with_run(
         drop(active);
         return status(scan_id);
     }
-    let Some(runtime) = mode.load_model(cancel, || run.measure(Stage::ModelLoad, load))? else {
-        drop(active);
-        return status(scan_id);
-    };
-    let runtime = runtime?;
-    if interrupted() {
-        drop(active);
-        return status(scan_id);
-    }
-    if runtime.spec.id != state.model_id {
-        return Err("人物模型已变化，请重试。".into());
-    }
-    let optimized = mode.optimized(|| runtime.uses_directml_for_index())?;
+    let spec = ai::catalog::active(ai::ModelKind::People);
     let mut store = Store::open(&scan, true)?.ok_or("无法创建人物索引。")?;
-    store
-        .connection
-        .execute("INSERT OR REPLACE INTO settings VALUES('enabled','1')", [])
-        .map_err(error)?;
-    ai::index_policy::approve(&store.connection, runtime.spec)?;
-    state.enabled = true;
-    state.needs_rebuild = false;
-    state.rebuild_reason = None;
     state.indexed = 0;
     state.failed = 0;
     let records = store.records()?;
@@ -246,7 +242,7 @@ pub(super) fn update_with_run(
             && r.stamp == item.file.stamp.portable_key()
             && r.rotation == rotation
             && r.geometry_version == faces::GEOMETRY_VERSION
-            && r.version == runtime.spec.feature_version
+            && r.version == spec.feature_version
             && (r.error.is_none() || automatic)
         {
             if r.error.is_none() {
@@ -260,19 +256,52 @@ pub(super) fn update_with_run(
         }
     }
     drop(records);
-    if !jobs.is_empty() && !interrupted() {
+    let runtime = if jobs.is_empty() || interrupted() {
+        None
+    } else {
+        let Some(runtime) = mode.load_model(cancel, || run.measure(Stage::ModelLoad, load))? else {
+            drop(active);
+            return status(scan_id);
+        };
+        let runtime = runtime?;
+        if runtime.spec.id != state.model_id {
+            return Err("人物模型已变化，请重试。".into());
+        }
+        Some(runtime)
+    };
+    if interrupted() {
+        drop(active);
+        return status(scan_id);
+    }
+    if !state.enabled || state.needs_rebuild {
+        store
+            .connection
+            .execute("INSERT OR REPLACE INTO settings VALUES('enabled','1')", [])
+            .map_err(error)?;
+        ai::index_policy::approve(&store.connection, spec)?;
+        state.enabled = true;
+        state.needs_rebuild = false;
+        state.rebuild_reason = None;
+    }
+    if let Some(runtime) = runtime {
+        let optimized = mode.optimized(|| runtime.uses_directml_for_index())?;
+        if let Some(stream) = &mut stream {
+            stream.submit(&jobs)?;
+        }
         let mut last = Instant::now();
         mode.with_prepared(
             optimized,
+            cancel,
             jobs.into_iter(),
             |(item, path, rotation)| {
                 if interrupted() {
                     return None;
                 }
-                let prepared = super::ai_search::decode_with_slot(
-                    &scan, item, &decodes, cancel, run,
-                )?
-                .map(|image| {
+                let decoded = match &mut stream {
+                    Some(stream) => stream.receive(item, rotation, cancel, run),
+                    None => super::ai_search::decode_with_slot(&scan, item, &decodes, cancel, run),
+                }?;
+                let prepared = decoded.map(|image| {
                     let input = optimized.then(|| {
                         run.measure(Stage::Prepare, || {
                             FaceRuntime::prepare_detection(image.image(), rotation, true)

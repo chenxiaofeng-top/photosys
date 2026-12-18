@@ -146,7 +146,7 @@ Intel macOS 使用上游 1.22.0 CPU 库，其他平台使用 1.24.2；Rust 绑�
 
 同一后端各模式均索引全部 40 张照片、检测到 48 个人脸，索引与人物归组指纹一致。无变化复扫复用全部结果，耗时 53–98 ms。CPU 双任务比单任务流水线节省 17.2%，缩略图和搜索 P95 分别增加 32.2% 和 25.7%，因此 CPU 默认使用单任务流水线。DirectML 双任务节省 23.0%，缩略图 P95 增加 19.9%，搜索 P95 下降 4.6%，达到发布门槛。首版默认开启范围限定为至少 12 个逻辑线程且实际使用 DirectML 的默认模型组合。
 
-在 PowerShell 中设置已下载模型的上级目录和肖像样本路径。每个后端和模式分别启动一个测试进程，内存测试可按输出的 PID 采样进程工作集，显存测试按实际推理适配器采样。`PHOTOSYS_AI_BENCHMARK_BACKEND` 可设为 `cpu` 或 `directml`，`PHOTOSYS_AI_BENCHMARK_MODE` 可设为 `serial`、`pipeline` 或 `concurrent`。每个组合默认运行三轮。
+在 PowerShell 中设置已下载模型的上级目录和肖像样本路径。每个后端和模式分别启动一个测试进程，内存测试可按输出的 PID 采样进程工作集，显存测试按实际推理适配器采样。`PHOTOSYS_AI_BENCHMARK_BACKEND` 可设为 `cpu` 或 `directml`，`PHOTOSYS_AI_BENCHMARK_MODE` 可设为 `serial`、`pipeline`、`concurrent` 或 `paired`。联合模式 `paired` 要求工作负载为 `both`。每个组合默认运行三轮。
 
 ```powershell
 $env:PHOTOSYS_MODEL_OPTIONS_DIR = 'D:\path\to\model-options'
@@ -206,6 +206,56 @@ $testExecutable = Get-ChildItem src-tauri/target/release/deps -Filter 'photosys_
 | 两项总耗时 | 423.533 | 407.267 | 16.266（3.84%） |
 
 两轮的照片清单和索引指纹相同。每项各成功 633 张、失败 0 张，共检出 793 个人脸。目录扫描用时 1.089 秒与 0.927 秒，模型加载和预热用时 8.718 秒与 7.271 秒。建库期间 GPU 平均占用 49.7% 与 47.8%，显存峰值分别为 2,328 MiB 与 2,034 MiB。FFmpeg 子进程分别累计使用 641.094 与 633.812 CPU 秒。
+
+### 联合建库验证（2026-12-18）
+
+Windows x64、i7-9750H（12 个逻辑线程）、GTX 1650 4 GiB、DirectML、Chinese-CLIP L/14 336px 和 YuNet + AuraFace。使用发布版测试程序。以下建库耗时均从已预热、空索引开始，含数据库写入。两项独立启动仍沿用原调度，媒体库的联合按钮使用 `paired`。
+
+| 同一批 40 张混合照片，无前台请求 | 三轮建库时间（秒） | 中位数（秒） | 合计 CPU 中位数（秒） |
+| --- | --- | ---: | ---: |
+| 依次建库，原 DirectML 设置 | 16.579 / 16.638 / 16.396 | 16.579 | 9.375 |
+| 联合建库，原 DirectML 设置 | 14.128 / 14.751 / 14.417 | 14.417 | 7.297 |
+| 联合建库，4 线程，关闭忙等 | 14.367 / 14.142 / 14.381 | 14.367 | 7.031 |
+| 联合建库，2 线程，关闭忙等 | 14.331 / 14.165 / 14.444 | 14.331 | 7.344 |
+| 联合建库，1 线程，关闭忙等 | 14.424 / 14.074 / 14.669 | 14.424 | 7.531 |
+
+每轮得到相同的特征指纹和 48 张人脸，未发生 CPU 回退。实际解码次数由 80 次降至 40 次。最快配置比依次建库耗时缩短 13.6%，超过 10% 验收门槛。联合模式各线程配置的差距小于 1%，仅对至少 12 个逻辑线程上的这两套 DirectML 模型采用 2 线程并关闭忙等。
+
+| 633 张真实照片（其中 347 张 HEIC） | 11 月两次顺序建库 | 12 月一次联合建库 |
+| --- | ---: | ---: |
+| 双索引耗时 | 423.533 / 407.267 秒 | 259.413 秒 |
+| 实际解码次数 | 1,266 / 1,266 | 633 |
+| 主进程 + FFmpeg 累计 CPU 时间 | 约 841.5 / 823.0 秒 | 560.125 秒 |
+| GPU 平均利用率 | 49.7% / 47.8% | 74.1% |
+| 整卡显存峰值 | 2,328 / 2,034 MiB | 2,259 MiB |
+| 无变化复扫 | 77.9 / 66.6 毫秒 | 33.8 毫秒 |
+
+同一照片清单，内容和人物各写入 633 条，失败 0 条，人脸 793 张。三次特征指纹均为 `764b9f51cb6d5d8c4af8b04a3a89bdfc0e08fdd8ac8b0b20f86b1d946edf418c`。联合建库较历史两轮耗时缩短 36.3%～38.8%。真实图库只复测一轮，三轮中位数取自上表的 40 张对照。历史主进程 CPU 时间按采样差估算，本次直接记录主进程 174.000 秒和 FFmpeg 386.125 秒。
+
+目录扫描耗时 6.869 秒。此次会话加载与预热 8.093 秒，连同首次建库合计 267.506 秒，未计入文件哈希校验。后续基准已将校验纳入冷启动并单列 `included_asset_verification`。空闲验证临时将两路超时缩短至 3 秒，3.379 秒后确认会话均释放，整卡显存回落到约 150 MiB。生产超时分别为 60 秒和 300 秒。该环境无法读取进程级 GPU 计数器，显存来自 NVIDIA 整卡采样。
+
+同一组大模型另做一次 1,000 张混合样本压力测试，其中 100 张为 48 MP HEIC。建库时循环请求 JPEG 缩略图和文字搜索，每轮请求后间隔 30 毫秒。双索引耗时 608.221 秒，两项各成功 1,000 张，解码 1,000 次，检出 1,200 张人脸。复扫耗时 60.3 毫秒，零解码。1,003 个前台样本的缩略图 P95 为 17.011 毫秒，搜索 P95 为 590.656 毫秒。GPU 平均利用率 93.2%，整卡显存峰值 2,297 MiB，未回退到 CPU。此项包含持续的前台推理，不能与空闲前台的建库时间直接比较。
+
+另用最终开发构建连续处理 40 张 48 MP HEIC，验证冷加载和显存释放。文件校验 8.619 秒，含校验的会话加载和预热 16.732 秒，建库 18.784 秒，合计 35.516 秒。两项各成功 40 张，共解码 40 次。11.1 毫秒的增量复扫确认零解码、零推理、零模型加载。此次通过 Windows GPU 进程计数器测得建库期间进程独占显存峰值 2,034.6 MiB，缩短空闲超时后回落至 0 MiB。开发构建数据仅用于功能验证。
+
+复现时沿用上方的模型与目录设置。先以 `pipeline` 运行，另建输出目录再以 `paired` 运行。保留相同的照片、前台负载和推理后端。使用 `-BaselineDirectory` 校验已成功完成的基线指纹，真实图库还会比对照片清单。
+
+```powershell
+$env:PHOTOSYS_AI_BENCHMARK_FOREGROUND = '0'
+$env:PHOTOSYS_AI_BENCHMARK_DML_THREADS = '4'
+$env:PHOTOSYS_AI_BENCHMARK_DML_SPIN = '1'
+$env:PHOTOSYS_AI_BENCHMARK_MODE = 'pipeline'
+$baseline = (New-Item -ItemType Directory src-tauri/target/index-reference).FullName
+./scripts/measure-ai-index.ps1 -Runner $testExecutable -OutputDirectory $baseline
+$env:PHOTOSYS_AI_BENCHMARK_MODE = 'paired'
+$env:PHOTOSYS_AI_BENCHMARK_DML_THREADS = '2'
+$env:PHOTOSYS_AI_BENCHMARK_DML_SPIN = '0'
+$env:PHOTOSYS_AI_BENCHMARK_IDLE = '1'
+$paired = (New-Item -ItemType Directory src-tauri/target/index-paired).FullName
+./scripts/measure-ai-index.ps1 -Runner $testExecutable -OutputDirectory $paired -BaselineDirectory $baseline
+```
+
+若要复现混合样本测试，在上述两次运行前清除 `PHOTOSYS_AI_BENCHMARK_ALBUM`，指定肖像样本，并设置 `PHOTOSYS_AI_BENCHMARK_PHOTOS=40`、`PHOTOSYS_AI_BENCHMARK_TRIALS=3`。建库期间浏览测试设置 `PHOTOSYS_AI_BENCHMARK_FOREGROUND=1`，仅高分辨率样本设置 `PHOTOSYS_AI_BENCHMARK_FIXTURE=heic`。前台样本使用真实的缩略图和文字搜索接口，不计界面渲染时间。
 
 ### 等价缩放、共享解码与推理调度
 

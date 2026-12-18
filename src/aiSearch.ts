@@ -24,6 +24,8 @@ export interface IndexStatus {
   indexed: number;
   failed: number;
   pending: number;
+  needsPrune: boolean;
+  taskError?: string;
   reused: number;
   writable: boolean;
   canOptimizeStorage: boolean;

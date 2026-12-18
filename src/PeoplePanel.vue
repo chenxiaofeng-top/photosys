@@ -1,23 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+import type { AiIndexing } from "./aiIndexing";
 import AiSearchSettings from "./AiSearchSettings.vue";
 import PeopleFaceEditor from "./PeopleFaceEditor.vue";
 import PeoplePending from "./PeoplePending.vue";
 import PeopleGroupingSettings from "./PeopleGroupingSettings.vue";
 import PeopleSimilaritySearch from "./PeopleSimilaritySearch.vue";
-import { personName, type Page, type Person, type PeopleStatus } from "./people";
-const props = defineProps<{ scanId: number; libraryBusy: boolean; selected?: Person; revision: number }>();
-const emit = defineEmits<{ select: [person: Person | undefined]; changed: []; preview: [fileId: number]; status: [status: PeopleStatus] }>();
-const ready = ref(false);
-const state = shallowRef<PeopleStatus>();
+import { personName, type Page, type Person } from "./people";
+const props = defineProps<{ scanId: number; libraryBusy: boolean; selected?: Person; revision: number; indexes: AiIndexing }>();
+const emit = defineEmits<{ select: [person: Person | undefined]; changed: []; preview: [fileId: number] }>();
+const settings = ref<InstanceType<typeof AiSearchSettings>>();
+defineExpose({ openSettings: () => settings.value?.openSettings() });
+const job = props.indexes.people;
+const state = computed(() => job.state.status);
 const people = shallowRef<Page<Person>>();
 const page = ref(0);
 const search = ref("");
 const committedSearch = ref("");
 const error = ref("");
-const indexTask = ref(false);
-const cancelling = ref(false);
 const saving = ref(false);
 const groupingBusy = ref(false);
 const similarityBusy = ref(false);
@@ -41,42 +42,18 @@ const mergeTarget = ref("");
 const issuePage = ref(0);
 const issuesOpen = ref(false);
 const issues = shallowRef<Page<{ path: string; reason: string }>>();
-let request = 0;
 let mounted = true;
-const running = computed(() => indexTask.value || !!state.value?.running);
+const running = computed(() => job.state.running || !!state.value?.running);
+watch([saving, groupingBusy, similarityBusy], () => {
+  job.state.editing = saving.value || groupingBusy.value || similarityBusy.value;
+}, { flush: "sync" });
 const editDisabled = computed(() => props.libraryBusy || saving.value || groupingBusy.value || similarityBusy.value || !state.value?.writable);
-function setState(value: PeopleStatus) { if (value.scanId === props.scanId && mounted) { state.value = value; emit("status", value); } }
-async function refresh(automatic = false) {
-  if (props.libraryBusy) return;
-  const scanId = props.scanId; const token = request;
-  try {
-    const value = await invoke<PeopleStatus>("people_index_status", { scanId });
-    if (!mounted || props.libraryBusy || token !== request || scanId !== props.scanId) return;
-    setState(value);
-    if (automatic && value.enabled && !value.needsRebuild && value.writable && ready.value && !running.value) void updateIndex(true);
-  } catch (cause) { if (!props.libraryBusy && mounted && token === request && scanId === props.scanId) error.value = String(cause); }
-}
-async function updateIndex(automatic = false) {
-  if (running.value || groupingBusy.value || props.libraryBusy || !ready.value) return;
-  const scanId = props.scanId; const token = ++request; indexTask.value = true; error.value = "";
-  try {
-    const value = await invoke<PeopleStatus>("people_update_index", { scanId, automatic, progress: new Channel<PeopleStatus>(v => { if (token === request) setState(v); }) });
-    if (mounted && token === request && scanId === props.scanId) { setState(value); emit("changed"); }
-  } catch (cause) { if (mounted && token === request && scanId === props.scanId) error.value = String(cause); }
-  finally { if (mounted && token === request) { indexTask.value = false; cancelling.value = false; void refresh(); } }
-}
-async function cancel() { cancelling.value = true; try { await invoke("people_cancel_index", { scanId: props.scanId }); } catch (cause) { error.value = String(cause); cancelling.value = false; } }
-watch(() => props.libraryBusy, busy => { if (!busy) void refresh(true); });
-watch(() => props.scanId, (id, old) => {
-  request++; indexTask.value = false; state.value = undefined; error.value = ""; page.value = 0; scope.value = "people"; search.value = ""; committedSearch.value = ""; issuesOpen.value = false; issuePage.value = 0; cancelling.value = false;
+watch(() => props.scanId, () => {
+  error.value = ""; page.value = 0; scope.value = "people"; search.value = ""; committedSearch.value = ""; issuesOpen.value = false; issuePage.value = 0;
   unnamedOnly.value = false; singlePhotoOnly.value = false; dispositionMessage.value = "";
   selectedDetails.value = undefined; similarityPerson.value = undefined;
   deleteDialog.value?.close();
-  if (old !== undefined) void invoke("people_cancel_index", { scanId: old }).catch(() => {});
-  if (id !== undefined) void refresh(true);
-}, { immediate: true });
-watch(ready, () => { void refresh(true); });
-watch(() => props.revision, () => { void refresh(); });
+});
 watch(search, (_, __, cleanup) => { const timer = setTimeout(() => { committedSearch.value = search.value; page.value = 0; }, 250); cleanup(() => clearTimeout(timer)); });
 watch(scope, () => { search.value = ""; committedSearch.value = ""; dispositionMessage.value = ""; }, { flush: "sync" });
 watch([scope, unnamedOnly, singlePhotoOnly], () => { page.value = 0; }, { flush: "sync" });
@@ -191,19 +168,16 @@ async function deletePeople() {
     saving.value = false;
   }
 }
-onBeforeUnmount(() => { mounted = false; request++; void invoke("people_cancel_index", { scanId: props.scanId }).catch(() => {}); });
+onBeforeUnmount(() => { mounted = false; job.state.editing = false; });
 </script>
 <template>
   <section class="people-panel" aria-label="人物相册">
     <section class="analysis-settings" aria-label="人物分析与模型设置">
-    <AiSearchSettings model-kind="people" :scan-id="scanId" :library-busy="libraryBusy" :people-status="state" :analysis-busy="running || groupingBusy || similarityBusy" @model-ready="ready = $event" @model-changed="request++; indexTask = false; cancelling = false; similarityPerson = undefined; refresh(false); emit('changed')" @rebuild="updateIndex(false)" />
+    <AiSearchSettings ref="settings" model-kind="people" :scan-id="scanId" :library-busy="libraryBusy" :indexes="indexes"
+      @model-changed="similarityPerson = undefined; emit('changed')" />
     <div class="people-actions">
-      <span role="status">{{ state?.queued ? '排队中 · ' : running ? '正在分析 · ' : '' }}已分析 {{ state?.indexed ?? 0 }} / {{ state?.total ?? 0 }} 张照片<span v-if="state?.pending"> · 待处理 {{ state.pending }} 张</span><span v-if="state?.failed"> · 失败 {{ state.failed }} 张</span></span>
-      <button v-if="running" type="button" class="secondary" :disabled="cancelling" @click="cancel">{{ cancelling ? '正在停止…' : '停止分析' }}</button>
-      <button v-else type="button" :disabled="!ready || libraryBusy || groupingBusy || similarityBusy || !state?.writable" @click="updateIndex(false)">{{ state?.needsRebuild ? '重建人物索引' : state?.enabled ? '更新分析 / 重试失败项' : '建立人物索引' }}</button>
       <button v-if="!selected" type="button" class="secondary" :disabled="editDisabled || !state?.undoDescription" @click="mutate('undo')">{{ state?.undoDescription ? `撤销：${state.undoDescription}` : '暂无可撤销操作' }}</button>
     </div>
-    <progress v-if="running && state?.total" :value="state.indexed + state.failed" :max="state.total" aria-label="人物分析进度"></progress>
     <p v-if="state" class="muted" role="status">{{ state.autoGrouping ? '自动分组已开启。相似人脸会在「待整理」中成组，确认后才会归入人物。' : '自动分组未开启，可在「待整理」中选人脸并手动新增人物。' }}</p>
     <p v-if="state?.message" class="notice" role="status">{{ state.message }}</p>
     <p v-if="state && !state.writable" class="notice">此相册只读，可以浏览已有的人物和时间线。</p>

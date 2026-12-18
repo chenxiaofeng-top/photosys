@@ -26,8 +26,8 @@ import { useAlbumSelection } from "./albumSelection";
 import PeopleFaceEditor from "./PeopleFaceEditor.vue";
 const LocationMap = defineAsyncComponent(() => import("./LocationMap.vue"));
 import { shortLocation, type Coordinates, type LocationMode, type Selection } from "./locations";
-import type { Person, PeopleStatus, Month } from "./people";
-import type { IndexStatus } from "./aiSearch";
+import type { Person, Month } from "./people";
+import { useAiIndexing } from "./aiIndexing";
 import { setLibraryThumbnailConcurrency } from "./libraryThumbnailQueue";
 
 type FileAction = "open" | "reveal" | "copy";
@@ -94,10 +94,18 @@ async function locateDetail() {
 const searchInput = ref("");
 const query = ref("");
 const searchMode = ref<"filename" | "content">("filename");
-const aiReady = ref(false);
-const aiIndex = ref<IndexStatus>();
-const aiPanel = ref<InstanceType<typeof AiSearchSettings>>();
 const aiRevision = ref(0);
+const peoplePanel = ref<InstanceType<typeof PeoplePanel>>();
+const indexes = useAiIndexing(computed(() => summary.value?.scanId), directory, busy,
+  () => { aiRevision.value++; }, () => { peopleRevision.value++; revision.value++; });
+const aiReady = computed(() => !!indexes.content.state.model?.activeReady);
+const aiIndex = computed(() => indexes.content.state.status);
+const peopleStatus = computed(() => indexes.people.state.status);
+async function openPeopleModel() {
+  emit("modeChange", "people");
+  await nextTick();
+  peoplePanel.value?.openSettings();
+}
 const sort = ref<Sort>("dateDesc");
 const timelineSort = ref<"dateDesc" | "dateAsc">("dateDesc");
 const libraryViewKey = "photosys.libraryView";
@@ -125,10 +133,9 @@ function setLibraryView(value: LibraryView) {
 const selectedPerson = shallowRef<Person>();
 const peopleVisited = ref(false);
 const peopleRevision = ref(0);
-const peopleStatus = shallowRef<PeopleStatus>();
 const months = shallowRef<Month[]>([]);
 const timelineError = ref("");
-function personChanged() { peopleRevision.value++; revision.value++; }
+function personChanged() { peopleRevision.value++; revision.value++; indexes.people.refresh(); }
 function selectPerson(person: Person | undefined) {
   selectedPerson.value = person;
   requestedPage.value = 0;
@@ -381,7 +388,7 @@ async function rotateDetail(delta: -90 | 90) {
     results.value = updatePage(results.value);
     detailPage.value = updatePage(detailPage.value);
     if (detail.value?.id === item.id) detail.value = { ...detail.value, rotation: saved };
-    void aiPanel.value?.refreshIndex();
+    indexes.refreshBoth(true);
   } catch (cause) {
     if (summary.value?.scanId === scanId) rotationError.value = String(cause);
   } finally {
@@ -488,7 +495,6 @@ function showScan(selected: string, scanned: Summary) {
   if (selected !== directory.value) {
     selectedPerson.value = undefined;
     selectedAlbum.value = undefined;
-    peopleStatus.value = undefined;
     libraryPreferences = undefined;
     kind.value = "all";
     dateFilter.value = ALL_DATES;
@@ -498,7 +504,6 @@ function showScan(selected: string, scanned: Summary) {
     sort.value = "dateDesc";
   }
   directory.value = selected;
-  aiIndex.value = undefined;
   emit("directoryChange", selected);
   results.value = undefined;
   issues.value = undefined;
@@ -537,8 +542,6 @@ function prepareDatabaseRestore() {
   albumsWritable.value = false;
   pendingFocus = undefined;
   selectedPerson.value = undefined;
-  peopleStatus.value = undefined;
-  aiIndex.value = undefined;
   summary.value = undefined;
   results.value = undefined;
   issues.value = undefined;
@@ -558,8 +561,11 @@ function databaseRestored(result: DatabaseRestoreResult) {
 function reloadAfterRestoreFailure() {
   if (directory.value) void scanDirectory(directory.value, "refresh");
 }
-function databaseBusy(value: boolean) { task.value = value ? "database" : undefined; }
-function databaseExported() { peopleRevision.value++; void aiPanel.value?.refreshIndex(); }
+function databaseBusy(value: boolean) {
+  if (value) indexes.beforeBackup();
+  task.value = value ? "database" : undefined;
+}
+function databaseExported() { peopleRevision.value++; indexes.afterBackup(); }
 
 async function toggleFavorite(item: Item) {
   const scanId = summary.value?.scanId;
@@ -608,7 +614,7 @@ async function showPersonPhoto(fileId: number) {
     await loadDetail(item);
   } catch (cause) { favoriteError.value = String(cause); }
 }
-function detailPeopleChanged() { peopleRevision.value++; peopleResultsDirty = true; }
+function detailPeopleChanged() { peopleRevision.value++; peopleResultsDirty = true; indexes.people.refresh(); }
 watch([detail, peopleRevision], async (_, __, cleanup) => {
   let current = true; cleanup(() => { current = false; }); detailPeople.value = [];
   const scanId = summary.value?.scanId; const item = detail.value;
@@ -874,9 +880,9 @@ async function performFileAction(action: FileAction) {
       </div>
     </header>
 
-    <AiSearchSettings v-show="!peopleMode && !albumsMode" ref="aiPanel" :scan-id="summary?.scanId" :library-busy="task !== undefined"
+    <AiSearchSettings v-show="!peopleMode && !albumsMode" :indexes="indexes" :scan-id="summary?.scanId" :library-busy="busy"
       @storage-busy-change="indexStorageBusy = $event"
-      @model-ready="aiReady = $event" @index-change="aiIndex = $event" @updated="aiRevision++" @model-changed="results = undefined; requestedPage = 0; aiRevision++" />
+      @open-people-model="openPeopleModel" @model-changed="results = undefined; requestedPage = 0; aiRevision++" />
 
     <div v-if="task === 'starting' || task === 'scanning'" class="scan-status" role="status">
       <ElIcon class="is-loading" aria-hidden="true"><Loading /></ElIcon>
@@ -896,8 +902,8 @@ async function performFileAction(action: FileAction) {
       <span class="empty-hint">照片保留在原目录，安心浏览</span>
     </div>
 
-    <PeoplePanel v-if="summary && peopleVisited" v-show="peopleMode" :scan-id="summary.scanId" :library-busy="busy"
-      :selected="selectedPerson" :revision="peopleRevision" @select="selectPerson" @changed="personChanged" @preview="showPersonPhoto" @status="peopleStatus = $event" />
+    <PeoplePanel v-if="summary && peopleVisited" ref="peoplePanel" v-show="peopleMode" :indexes="indexes" :scan-id="summary.scanId" :library-busy="busy"
+      :selected="selectedPerson" :revision="peopleRevision" @select="selectPerson" @changed="personChanged" @preview="showPersonPhoto" />
 
     <AlbumsPanel v-if="summary && albumsMode" :scan-id="summary.scanId" :library-busy="busy" :revision="albumsRevision"
       :selected="selectedAlbum" @select="selectAlbum" @changed="albumsRevision++" @add="addToAlbum" @writable="albumsWritable = $event" @busy-change="albumBusy" />
@@ -991,7 +997,7 @@ async function performFileAction(action: FileAction) {
         :suspended="indexStorageBusy" :inert="exportBusy" @select="selectLocation" />
 
       <p v-if="searchMode === 'content' && !aiReady" role="status">请在“AI 搜索设置”中选择模型目录并下载安装。</p>
-      <p v-else-if="searchMode === 'content' && !aiIndex?.enabled" role="status">请先点击“建立索引”，再描述照片内容进行搜索。</p>
+      <p v-else-if="searchMode === 'content' && !aiIndex?.enabled" role="status">请先建立内容索引，再描述照片内容进行搜索。</p>
       <p v-if="searchMode === 'content' && aiIndex?.enabled && (aiIndex.pending || aiIndex.running || aiIndex.failed)" role="status">
         当前搜索覆盖 {{ aiIndex.indexed }} 张照片，{{ aiIndex.pending }} 张待处理<span v-if="aiIndex.failed">，{{ aiIndex.failed }} 张处理失败</span>。
       </p>

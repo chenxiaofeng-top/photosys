@@ -5,6 +5,7 @@ pub(crate) mod export;
 mod favorites;
 #[cfg(test)]
 mod index_benchmark;
+pub(crate) mod joint_index;
 mod live;
 pub(crate) mod locations;
 pub(crate) mod people;

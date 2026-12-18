@@ -1480,6 +1480,69 @@ fn legacy_auto_only_groups_are_filtered_and_confirmed_edits_survive_migration() 
     assert_eq!(assigned(&store, ids[0]), Some(person));
 }
 
+// A single portrait stays in the ungrouped queue until the user confirms it.
+fn only_pending_portrait(id: u64) -> i64 {
+    let overview = serde_json::to_value(pending::overview(id, 0, None).unwrap()).unwrap();
+    assert_eq!(overview["groups"]["total"], 0);
+    assert_eq!(overview["ungroupedCount"], 1);
+    let view = pending::View {
+        token: overview["token"].as_str().unwrap().into(),
+        group_id: None,
+    };
+    let cards = query::pending_faces(id, 0, &view).unwrap();
+    assert_eq!(cards.total, 1);
+    let face = &cards.items[0];
+    assert_eq!(face.person_id, None);
+    assert!(!face.manual && !face.needs_review);
+    face.id
+}
+
+fn name_first_portrait(id: u64, name: &str) -> (i64, i64) {
+    assert_eq!(
+        query::people(id, "", 0, Default::default()).unwrap().total,
+        0
+    );
+    let face = only_pending_portrait(id);
+    tauri::async_runtime::block_on(people_edit(
+        id,
+        Edit::Assign {
+            face_ids: vec![face],
+            person_id: None,
+            name: Some(name.into()),
+        },
+        None,
+    ))
+    .unwrap();
+    let named = query::people(id, name, 0, Default::default()).unwrap();
+    assert_eq!(named.total, 1);
+    assert_eq!(named.items[0].photo_count, 1);
+    (face, named.items[0].id)
+}
+
+fn confirm_matching_portrait(id: u64, person: i64) {
+    let face = only_pending_portrait(id);
+    assert_eq!(suggested_people(id, &[face])[&face], [person]);
+    let version = ai::catalog::active(ai::ModelKind::People).feature_version;
+    tauri::async_runtime::block_on(people_edit(
+        id,
+        Edit::Assign {
+            face_ids: vec![face],
+            person_id: Some(person),
+            name: None,
+        },
+        Some(version.into()),
+    ))
+    .unwrap();
+    assert_eq!(status(id).unwrap().pending_faces, 0);
+    let confirmed = query::faces(id, FaceScope::Person, Some(person), None, 0).unwrap();
+    assert!(
+        confirmed
+            .items
+            .iter()
+            .any(|item| item.id == face && item.manual)
+    );
+}
+
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires real models, an OpenCV test portrait, and a Windows hardware GPU"]
@@ -1504,24 +1567,7 @@ fn real_directml_people_reuses_cpu_index_and_manual_identity() {
             .indexed,
         1
     );
-    let person = query::people(id, "", 0, Default::default()).unwrap().items[0].id;
-    let face = query::faces(id, FaceScope::Person, Some(person), None, 0)
-        .unwrap()
-        .items[0]
-        .id;
-    Store::open(&scan(id).unwrap(), true)
-        .unwrap()
-        .unwrap()
-        .edit(Edit::Assign {
-            face_ids: vec![face],
-            person_id: None,
-            name: Some("样例人物".into()),
-        })
-        .unwrap();
-    let named = query::people(id, "样例人物", 0, Default::default())
-        .unwrap()
-        .items[0]
-        .id;
+    let (face, named) = name_first_portrait(id, "样例人物");
 
     let gpu = Arc::new(FaceRuntime::load_with_device(&model, spec, &device).unwrap());
     fs::copy(&portrait, album.path().join("b.jpg")).unwrap();
@@ -1529,8 +1575,13 @@ fn real_directml_people_reuses_cpu_index_and_manual_identity() {
     let added = update(id, true, &progress, || Ok(gpu.clone())).unwrap();
     assert_eq!((added.indexed, added.reused, added.failed), (2, 1, 0));
     assert!(!added.needs_rebuild);
-    let same = update(id, true, &progress, || Ok(cpu.clone())).unwrap();
+    assert_eq!(added.pending_faces, 1);
+    let same = update(id, true, &progress, || {
+        panic!("unchanged index loaded CPU model")
+    })
+    .unwrap();
     assert_eq!(same.reused, 2);
+    confirm_matching_portrait(id, named);
     let person = &query::people(id, "样例人物", 0, Default::default())
         .unwrap()
         .items[0];
@@ -1595,22 +1646,37 @@ fn real_faces_install_incremental_cancel_and_restore() {
         query::people(id, "", 0, Default::default()).unwrap().total,
         0
     );
-    let same = update(id, true, &channel, || Ok(runtime.clone())).unwrap();
+    let same = update(id, true, &channel, || {
+        panic!("unchanged index loaded model")
+    })
+    .unwrap();
     assert_eq!(same.reused, 3);
     assert_eq!(same.pending_faces, 3);
     let overview = serde_json::to_value(pending::overview(id, 0, None).unwrap()).unwrap();
     assert_eq!(overview["groups"]["items"][0]["count"], 3);
-    let f = query::faces(id, FaceScope::Pending, None, None, 0).unwrap();
+    let view = pending::View {
+        token: overview["token"].as_str().unwrap().into(),
+        group_id: Some(overview["groups"]["items"][0]["id"].as_i64().unwrap()),
+    };
+    let f = query::pending_faces(id, 0, &view).unwrap();
+    assert_eq!(f.total, 3);
     let face_id = f.items[0].id;
-    let scan = scan(id).unwrap();
-    let mut s = Store::open(&scan, true).unwrap().unwrap();
-    s.edit(Edit::Assign {
-        face_ids: vec![face_id],
-        person_id: None,
-        name: Some("样例人物".into()),
+    edit_pending_group(
+        id,
+        view,
+        pending::Selection::Selected {
+            face_ids: vec![face_id],
+        },
+        None,
+        Some("样例人物".into()),
+        false,
+    )
+    .unwrap();
+    let named = update(id, true, &channel, || {
+        panic!("naming should reuse all features")
     })
     .unwrap();
-    update(id, true, &channel, || Ok(runtime.clone())).unwrap();
+    assert_eq!((named.reused, named.pending_faces), (3, 2));
     assert_eq!(
         query::people(id, "样例人物", 0, Default::default())
             .unwrap()
@@ -1636,8 +1702,6 @@ fn real_faces_install_incremental_cancel_and_restore() {
             .any(|f| f.id == face_id && f.needs_review)
     );
     // A callback cancels after a committed image, proving completed records survive.
-    drop(s);
-    drop(scan);
     for i in 3..10 {
         fs::copy(
             models.join("lena.jpg"),
@@ -2308,24 +2372,8 @@ fn real_people_model_selection_keeps_manual_identity_and_requires_manual_start()
         1
     );
     drop(runtime);
-    let person = query::people(id, "", 0, Default::default()).unwrap().items[0].id;
-    let cards = query::faces(id, FaceScope::Person, Some(person), None, 0).unwrap();
-    assert!(!cards.items.is_empty());
-    let face_id = cards.items[0].id;
+    let (face_id, person) = name_first_portrait(id, "家人");
     let scan = scan(id).unwrap();
-    let mut store = Store::open(&scan, true).unwrap().unwrap();
-    store
-        .edit(Edit::Assign {
-            face_ids: vec![face_id],
-            person_id: None,
-            name: Some("家人".into()),
-        })
-        .unwrap();
-    drop(store);
-    let person = query::people(id, "家人", 0, Default::default())
-        .unwrap()
-        .items[0]
-        .id;
     let new = ai::catalog::find(ai::ModelKind::People, "yunet-auraface-fp32-v1").unwrap();
     ai::catalog::select(new);
     assert!(status(id).unwrap().needs_rebuild);
@@ -2366,7 +2414,8 @@ fn real_people_model_selection_keeps_manual_identity_and_requires_manual_start()
     let incremental = update(id, true, &Channel::new(|_| Ok(())), || Ok(runtime.clone())).unwrap();
     assert_eq!(incremental.reused, 1);
     assert_eq!(incremental.indexed, 2);
-    assert_eq!(incremental.pending_faces, 0);
+    assert_eq!(incremental.pending_faces, 1);
+    confirm_matching_portrait(id, person);
     assert_eq!(
         query::faces(id, FaceScope::Person, Some(person), None, 0)
             .unwrap()

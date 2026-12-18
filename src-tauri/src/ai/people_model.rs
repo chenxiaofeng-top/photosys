@@ -1,12 +1,12 @@
 //! Independent face model selection and verified installation.
 use super::{
     catalog::{self, ModelSpec},
-    device::{self, SessionDevice, SessionStatus},
+    device::{self, SessionStatus},
     error,
     faces::FaceRuntime,
+    idle::{Cache, Loaded, PEOPLE_IDLE},
     model::{
-        self, InstallProgress, ModelKind, ModelStatus, PEOPLE_GENERATION, Source,
-        regular_directory, regular_file,
+        self, InstallProgress, ModelKind, ModelStatus, PEOPLE_GENERATION, Source, regular_directory,
     },
     packages,
 };
@@ -15,19 +15,16 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 use tauri::{AppHandle, Manager, ipc::Channel};
 static TASK: Mutex<()> = Mutex::new(());
 static CANCEL: AtomicBool = AtomicBool::new(false);
-static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
-struct Loaded {
-    directory: PathBuf,
-    stamps: packages::Stamps,
-    runtime: Arc<FaceRuntime>,
-}
+static LOADED: LazyLock<Cache<FaceRuntime>> =
+    LazyLock::new(|| Cache::new(PEOPLE_IDLE, FaceRuntime::inference_status));
+
 fn config(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -43,94 +40,34 @@ fn selected(app: &AppHandle) -> Result<Option<PathBuf>, String> {
     }
 }
 pub(crate) fn runtime(app: &AppHandle) -> Result<Arc<FaceRuntime>, String> {
-    runtime_for(app, catalog::active(ModelKind::People), true)
+    let base = selected(app)?.ok_or("请先选择人物模型目录并安装模型。")?;
+    LOADED.runtime(
+        app,
+        &base,
+        catalog::active(ModelKind::People),
+        FaceRuntime::load_with_device,
+    )
 }
 
 pub(super) fn inference_status() -> Result<Vec<SessionStatus>, String> {
-    let loaded = LOADED.lock().map_err(error)?;
-    match loaded.as_ref() {
-        Some(model) if model.runtime.spec.id == catalog::active(ModelKind::People).id => {
-            model.runtime.inference_status()
-        }
-        _ => Ok(Vec::new()),
-    }
+    LOADED.status(catalog::active(ModelKind::People).id)
 }
 
-fn runtime_for(
-    app: &AppHandle,
-    spec: &'static ModelSpec,
-    prefer_device: bool,
-) -> Result<Arc<FaceRuntime>, String> {
-    let base = selected(app)?.ok_or("请先选择人物模型目录并安装模型。")?;
-    regular_directory(&base)?;
-    let directory = base.join(spec.id);
-    regular_directory(&directory)?;
-    let stamps = packages::stamps(&directory, &spec.assets)?;
-    let mut loaded = LOADED.lock().map_err(error)?;
-    if prefer_device
-        && let Some(l) = loaded.as_ref()
-        && l.directory == directory
-        && l.stamps == stamps
-    {
-        return Ok(l.runtime.clone());
-    }
-    model::verify_spec(&directory, spec)?;
-    let runtime = Arc::new(if prefer_device {
-        FaceRuntime::load_with_device(&directory, spec, &SessionDevice::preferred(app)?)?
-    } else {
-        device::initialize(app)?;
-        FaceRuntime::load_spec(&directory, spec)?
-    });
-    if spec.id == catalog::active(ModelKind::People).id {
-        *loaded = Some(Loaded {
-            directory,
-            stamps,
-            runtime: runtime.clone(),
-        });
-        device::notify(app);
-    }
-    Ok(runtime)
+pub(super) fn allows_directml() -> Result<bool, String> {
+    LOADED.allows_directml(catalog::active(ModelKind::People).id)
 }
+
+pub(super) fn ensure_installed(app: &AppHandle) -> Result<(), String> {
+    let _task = TASK.try_lock().map_err(|_| "请等待人物模型安装结束。")?;
+    model::require_installed(selected(app)?, ModelKind::People)
+}
+
 pub(crate) fn status_for(app: &AppHandle, spec: &'static ModelSpec) -> Result<ModelStatus, String> {
-    let base = selected(app)?;
-    let active = catalog::active(ModelKind::People);
-    let mut value = ModelStatus {
-        directory: base.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        ready: false,
-        total_bytes: spec.assets.iter().map(|a| a.size).sum(),
-        resumable_bytes: 0,
-        message: None,
-        model_id: spec.id,
-        active_model_id: active.id,
-        active_ready: false,
-    };
-    if let Some(base) = base {
-        let staging = base.join(format!(".{}.partial", spec.id));
-        value.resumable_bytes = spec
-            .assets
-            .iter()
-            .map(|a| regular_file(&staging.join(a.name)).map_or(0, |m| m.len().min(a.size)))
-            .sum();
-        if let Ok(_task) = TASK.try_lock() {
-            if base.join(spec.id).exists() {
-                match runtime_for(app, spec, spec.id == active.id) {
-                    Ok(_) => value.ready = true,
-                    Err(e) => value.message = Some(e),
-                }
-            } else if let Err(e) = regular_directory(&base) {
-                value.message = Some(e);
-            }
-            value.active_ready = if spec.id == active.id {
-                value.ready
-            } else {
-                runtime(app).is_ok()
-            };
-        } else {
-            value.message = Some("正在安装人物模型…".into());
-        }
-    }
-    Ok(value)
+    let task = TASK.try_lock();
+    let busy = task.is_err().then_some("正在安装人物模型…");
+    Ok(model::model_status(selected(app)?, spec, busy))
 }
+
 pub(crate) fn set_directory(app: &AppHandle, directory: &str) -> Result<ModelStatus, String> {
     let task = TASK.try_lock().map_err(|_| "请先取消人物模型安装。")?;
     let _index = crate::library::people::stop_and_wait()?;
@@ -146,7 +83,7 @@ pub(crate) fn set_directory(app: &AppHandle, directory: &str) -> Result<ModelSta
     temp.write_all(directory.as_bytes()).map_err(error)?;
     temp.persist(config).map_err(error)?;
     PEOPLE_GENERATION.fetch_add(1, Ordering::Relaxed);
-    *LOADED.lock().map_err(error)? = None;
+    LOADED.clear()?;
     device::notify(app);
     drop(task);
     status_for(app, catalog::active(ModelKind::People))
@@ -184,7 +121,7 @@ pub(crate) fn install_spec(
         },
         || {
             if spec.id == catalog::active(ModelKind::People).id {
-                *LOADED.lock().map_err(error)? = None;
+                LOADED.clear()?;
                 device::notify(app);
             }
             Ok(())
@@ -197,20 +134,14 @@ pub(crate) fn install_spec(
 pub(crate) fn activate(app: &AppHandle, spec: &'static ModelSpec) -> Result<ModelStatus, String> {
     let task = TASK.try_lock().map_err(|_| "请等待人物模型安装结束。")?;
     let _index = crate::library::people::stop_and_wait()?;
-    let runtime = runtime_for(app, spec, true)?;
-    let directory = selected(app)?.ok_or("缺少模型目录。")?.join(spec.id);
-    let stamps = packages::stamps(&directory, &spec.assets)?;
+    let base = selected(app)?.ok_or("请先选择人物模型目录并安装模型。")?;
+    let loaded = Loaded::verified(app, &base, spec, FaceRuntime::load_with_device)?;
     {
         let _edits = crate::library::people::lock_edits()?;
         model::persist_choice(app, spec)?;
         PEOPLE_GENERATION.fetch_add(1, Ordering::Relaxed);
-        *LOADED.lock().map_err(error)? = Some(Loaded {
-            directory,
-            stamps,
-            runtime,
-        });
+        LOADED.publish(app, loaded)?;
     }
-    device::notify(app);
     drop(task);
     status_for(app, spec)
 }

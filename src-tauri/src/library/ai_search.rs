@@ -21,13 +21,12 @@ use crate::ai::DIM;
 use crate::ai::indexing::{Active, DecodeAccess, Decoded, Mode, Run, Stage};
 use crate::ai::{self, FEATURE_VERSION, MODEL_GENERATION, error};
 
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 pub(crate) fn stop_and_wait() -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    cancel_all();
-    SERIAL.lock().map_err(error)
+    ACTIVE.stop_and_wait(&SERIAL)
 }
 
-static ACTIVE: Active = Active::new();
+pub(super) static ACTIVE: Active = Active::new();
 const INDEX_PAGE_SIZE: u32 = 16 * 1024;
 
 pub(crate) fn cancel_all() {
@@ -51,7 +50,10 @@ pub(crate) struct IndexStatus {
     pub(super) failed: usize,
     pending: usize,
     pub(super) reused: usize,
-    writable: bool,
+    pub(super) writable: bool,
+    pub(super) needs_prune: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) task_error: Option<String>,
     can_optimize_storage: bool,
     message: Option<String>,
     model_id: &'static str,
@@ -318,7 +320,7 @@ fn is_writable(scan: &Scan) -> bool {
     }
 }
 
-fn status(scan_id: u64) -> Result<IndexStatus, String> {
+pub(super) fn status(scan_id: u64) -> Result<IndexStatus, String> {
     let scan = scan(scan_id)?;
     let rotations = rotations(scan_id)?;
     let spec = ai::catalog::active(ai::ModelKind::Search);
@@ -340,6 +342,7 @@ fn status(scan_id: u64) -> Result<IndexStatus, String> {
                 && index_page_size(&cache.connection).map_err(error)? < INDEX_PAGE_SIZE
                 && !index_uses_wal(&cache.connection).map_err(error)?;
             let records = cache.records()?;
+            status.needs_prune = records.len() > status.total;
             for item in scan.items.iter().filter(|i| eligible(i)) {
                 let rotation = rotations.get(&item.file.id).copied().unwrap_or(0);
                 if let Some(record) = records
@@ -516,9 +519,20 @@ pub(super) fn update_with_run(
     load_model: impl FnOnce() -> Result<Arc<ai::inference::Runtime>, String>,
 ) -> Result<IndexStatus, String> {
     let _serial = SERIAL.lock().map_err(error)?;
-    let mode = run.mode.for_active_models();
-    let scan = scan(scan_id)?;
     let initial = status(scan_id)?;
+    update_reserved(initial, automatic, progress, run, load_model, None)
+}
+
+pub(super) fn update_reserved(
+    initial: IndexStatus,
+    automatic: bool,
+    progress: &Channel<IndexStatus>,
+    run: &Run,
+    load_model: impl FnOnce() -> Result<Arc<ai::inference::Runtime>, String>,
+    joint: Option<super::joint_index::Input>,
+) -> Result<IndexStatus, String> {
+    let scan_id = initial.scan_id;
+    let scan = scan(scan_id)?;
     if automatic && (!initial.enabled || !initial.writable || initial.needs_rebuild) {
         return Ok(initial);
     }
@@ -526,10 +540,13 @@ pub(super) fn update_with_run(
         return Err("此相册的 AI 索引不可写，已有索引仍可用于搜索。".into());
     }
     let generation = MODEL_GENERATION.load(Ordering::Relaxed);
-    let active = ACTIVE.start(scan_id)?;
+    let (mode, active, mut stream) = super::joint_index::input(joint, run, &ACTIVE, scan_id)?;
     let cancel = &active.job.cancel;
     let mut state = initial;
     state.running = true;
+    if !automatic {
+        state.pending += std::mem::take(&mut state.failed);
+    }
     let Some(_analysis) = mode.admit(&active.job, || {
         state.queued = true;
         let _ = progress.send(state.clone());
@@ -550,29 +567,7 @@ pub(super) fn update_with_run(
         drop(active);
         return status(scan_id);
     }
-    let Some(runtime) = mode.load_model(cancel, || run.measure(Stage::ModelLoad, load_model))?
-    else {
-        drop(active);
-        return status(scan_id);
-    };
-    let runtime = runtime?;
-    if interrupted() {
-        drop(active);
-        return status(scan_id);
-    }
-    if runtime.spec.id != state.model_id {
-        return Err("模型已变化，请重试索引。".into());
-    }
-    let optimized = mode.optimized(|| runtime.uses_directml_for_index())?;
     let mut cache = Cache::open(&scan, true)?.ok_or("无法创建 AI 索引。")?;
-    cache
-        .connection
-        .execute("INSERT OR REPLACE INTO settings VALUES ('enabled',1)", [])
-        .map_err(error)?;
-    ai::index_policy::approve(&cache.connection, runtime.spec)?;
-    state.enabled = true;
-    state.needs_rebuild = false;
-    state.rebuild_reason = None;
     let records = cache.records()?;
     let saved_rotations = rotations(scan_id)?;
     let mut jobs = Vec::new();
@@ -598,16 +593,54 @@ pub(super) fn update_with_run(
         }
     }
     drop(records);
-    if !jobs.is_empty() && !interrupted() {
+    let runtime = if jobs.is_empty() || interrupted() {
+        None
+    } else {
+        let Some(runtime) =
+            mode.load_model(cancel, || run.measure(Stage::ModelLoad, load_model))?
+        else {
+            drop(active);
+            return status(scan_id);
+        };
+        let runtime = runtime?;
+        if runtime.spec.id != state.model_id {
+            return Err("模型已变化，请重试索引。".into());
+        }
+        Some(runtime)
+    };
+    if interrupted() {
+        drop(active);
+        return status(scan_id);
+    }
+    if !state.enabled || state.needs_rebuild {
+        cache
+            .connection
+            .execute("INSERT OR REPLACE INTO settings VALUES ('enabled',1)", [])
+            .map_err(error)?;
+        ai::index_policy::approve(&cache.connection, cache.spec)?;
+        state.enabled = true;
+        state.needs_rebuild = false;
+        state.rebuild_reason = None;
+    }
+    if let Some(runtime) = runtime {
+        let optimized = mode.optimized(|| runtime.uses_directml_for_index())?;
+        if let Some(stream) = &mut stream {
+            stream.submit(&jobs)?;
+        }
         let mut batch = Vec::with_capacity(8);
         mode.with_prepared(
             optimized,
+            cancel,
             jobs.into_iter(),
             |(item, path, rotation)| {
                 if interrupted() {
                     return None;
                 }
-                let input = decode_with_slot(&scan, item, &decodes, cancel, run)?.map(|image| {
+                let decoded = match &mut stream {
+                    Some(stream) => stream.receive(item, rotation, cancel, run),
+                    None => decode_with_slot(&scan, item, &decodes, cancel, run),
+                }?;
+                let input = decoded.map(|image| {
                     run.measure(Stage::Prepare, || {
                         runtime.prepare_image(image.image(), rotation, optimized)
                     })
